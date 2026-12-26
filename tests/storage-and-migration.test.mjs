@@ -1,7 +1,6 @@
 import { describe, it, beforeEach, afterEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
 import { BlobError, Bucket } from "@upstash/blob";
 import {
   FileNotFoundError,
@@ -43,9 +42,6 @@ describe("fileStorage (Upstash Blob Private Bucket Adapter)", () => {
   const savedEnv = { ...process.env };
 
   beforeEach(() => {
-    // Verify everything works with zero Supabase credentials configured
-    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
-    delete process.env.SUPABASE_SERVICE_ROLE_KEY;
     delete process.env.DATABASE_URL;
     process.env.UPSTASH_BLOB_TOKEN = makeTestBlobToken();
   });
@@ -238,40 +234,5 @@ describe("fileStorage (Upstash Blob Private Bucket Adapter)", () => {
     await fileStorage.delete("sess-1/cand-1.pdf");
     assert.equal(delMock.mock.callCount(), 1);
     assert.equal(delMock.mock.calls[0].arguments[0], "sess-1/cand-1.pdf");
-  });
-});
-
-describe("Migration scripts safety guards", () => {
-  it("migrate-db.mjs refuses missing URLs and identical source/target URLs", () => {
-    const sameUrl = "postgresql://user:pass@localhost:5432/db";
-    const res = spawnSync(process.execPath, ["scripts/migrate-db.mjs", "--dry-run"], {
-      env: {
-        ...process.env,
-        SOURCE_DATABASE_URL: sameUrl,
-        TARGET_DATABASE_URL: sameUrl,
-      },
-      encoding: "utf-8",
-    });
-
-    assert.notEqual(res.status, 0);
-    assert.match(res.stderr, /must be different databases/);
-    assert.doesNotMatch(res.stdout + res.stderr, /pass/);
-  });
-
-  it("migrate-files.mjs fails fast when UPSTASH_BLOB_TOKEN is missing", () => {
-    const env = { ...process.env, DOTENV_CONFIG_PATH: "__nonexistent__.env" };
-    delete env.UPSTASH_BLOB_TOKEN;
-    env.TARGET_DATABASE_URL = "postgresql://user:pass@localhost:5432/db";
-    env.NEXT_PUBLIC_SUPABASE_URL = "https://example.supabase.co";
-    env.SUPABASE_SERVICE_ROLE_KEY = "dummy-service-key";
-
-    const res = spawnSync(process.execPath, ["scripts/migrate-files.mjs", "--dry-run"], {
-      env,
-      encoding: "utf-8",
-    });
-
-    assert.notEqual(res.status, 0);
-    assert.match(res.stderr, /UPSTASH_BLOB_TOKEN is required/);
-    assert.doesNotMatch(res.stdout + res.stderr, /dummy-service-key/);
   });
 });

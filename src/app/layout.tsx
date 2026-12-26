@@ -34,16 +34,54 @@ const bangers = Bangers({
 });
 
 export const metadata: Metadata = {
-  title: "Recruvia",
+  metadataBase: new URL("https://recruvia.spyguy.dev"),
+  title: "Recruvia | AI-Powered Resume Screening",
   description:
-    "Upload resumes, paste your Job Description, and get an organized list of candidates to help you screen applicants efficiently.",
+    "Screen resumes against job descriptions with AI-powered candidate scoring, ranking, and real-time analysis.",
   keywords: [
     "resume screening",
     "AI recruiting",
     "candidate ranking",
-    "HR tool",
+    "applicant tracking",
     "hiring",
   ],
+  alternates: {
+    canonical: "/",
+  },
+  openGraph: {
+    title: "Recruvia | AI-Powered Resume Screening",
+    description:
+      "Screen resumes against job descriptions with AI-powered candidate scoring, ranking, and real-time analysis.",
+    url: "https://recruvia.spyguy.dev",
+    siteName: "Recruvia",
+    type: "website",
+    locale: "en_US",
+    images: [
+      {
+        url: "/og-image.png",
+        width: 1200,
+        height: 630,
+        alt: "Recruvia — AI-Powered Resume Screening",
+      },
+    ],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "Recruvia | AI-Powered Resume Screening",
+    description:
+      "Screen resumes against job descriptions with AI-powered candidate scoring, ranking, and real-time analysis.",
+    images: ["/og-image.png"],
+  },
+  robots: {
+    index: true,
+    follow: true,
+    googleBot: {
+      index: true,
+      follow: true,
+      "max-image-preview": "large",
+      "max-snippet": -1,
+    },
+  },
 };
 
 export default function RootLayout({
