@@ -20,7 +20,7 @@ export async function DELETE(
       );
     }
 
-    // Delete local file
+    // Delete object from Upstash Blob (treats missing objects as success)
     await fileStorage.delete(candidate.fileKey);
 
     // Delete DB record
@@ -30,7 +30,10 @@ export async function DELETE(
 
     return new NextResponse(null, { status: 204 });
   } catch (error) {
-    console.error("Resume delete error:", error);
+    console.error(
+      "Resume delete error:",
+      error instanceof Error ? error.message : "Unknown error"
+    );
     return NextResponse.json(
       { error: { code: "DELETE_FAILED", message: "Failed to delete file." } },
       { status: 500 }

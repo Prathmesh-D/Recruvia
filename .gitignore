@@ -47,3 +47,6 @@ next-env.d.ts
 # User uploads
 /uploads
 /public/uploads
+
+# Migration reports (contain fileKey metadata; never commit)
+/migration-reports

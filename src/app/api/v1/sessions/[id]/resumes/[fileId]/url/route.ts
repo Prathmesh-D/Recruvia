@@ -1,11 +1,8 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { createClient } from "@supabase/supabase-js";
+import { FileNotFoundError, fileStorage } from "@/lib/fileStorage";
 
-// Initialize Supabase client
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
-const supabase = createClient(supabaseUrl, supabaseKey);
+export const dynamic = "force-dynamic";
 
 export async function GET(
   request: Request,
@@ -25,24 +22,34 @@ export async function GET(
       return NextResponse.json({ error: "File not found" }, { status: 404 });
     }
 
-    // Generate a secure signed URL that expires in 1 hour
-    const { data, error } = await supabase.storage
-      .from("resumes")
-      .createSignedUrl(candidate.fileKey, 3600);
+    const requestUrl = new URL(request.url);
+    const forceDownload = requestUrl.searchParams.get("download") === "1";
 
-    if (error || !data) {
-      console.error("Failed to generate signed URL:", error);
-      return NextResponse.json(
-        { error: "Failed to generate secure URL for file" },
-        { status: 500 }
-      );
-    }
+    // Generate a short-lived signed URL (5 minutes) from our private Upstash Blob bucket
+    const { url } = await fileStorage.getSignedReadUrl(candidate.fileKey, {
+      expiresIn: "5m",
+      contentType: candidate.mimeType || undefined,
+      ...(forceDownload ? { downloadAs: candidate.originalName } : {}),
+    });
 
-    return NextResponse.redirect(data.signedUrl);
+    return NextResponse.redirect(url, {
+      status: 302,
+      headers: {
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        Pragma: "no-cache",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
   } catch (error) {
-    console.error("Error generating file URL:", error);
+    if (error instanceof FileNotFoundError) {
+      return NextResponse.json({ error: "File not found" }, { status: 404 });
+    }
+    console.error(
+      "Error generating file URL:",
+      error instanceof Error ? error.message : "Unknown error"
+    );
     return NextResponse.json(
-      { error: "Internal server error" },
+      { error: "Failed to generate secure URL for file" },
       { status: 500 }
     );
   }

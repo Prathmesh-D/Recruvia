@@ -1,92 +1,178 @@
-import { createClient } from "@supabase/supabase-js";
+import { createHash } from "crypto";
+import { BlobError, Bucket, type BlobInfo } from "@upstash/blob";
 
-// Initialize Supabase client
-// We use the Service Role key so our backend can bypass RLS and freely manage the bucket
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
 
-const supabase = createClient(supabaseUrl, supabaseKey);
+const MIME_BY_EXT: Record<string, string> = {
+  pdf: "application/pdf",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  txt: "text/plain; charset=utf-8",
+};
 
-const BUCKET_NAME = "resumes";
+type SignedReadUrlOptions = Parameters<Bucket["signedReadUrl"]>[1];
+
+export class FileNotFoundError extends Error {
+  constructor(fileKey: string) {
+    super(`File not found in Upstash Blob: ${fileKey}`);
+    this.name = "FileNotFoundError";
+  }
+}
+
+let cachedToken: string | undefined;
+let cachedBucket: Bucket | undefined;
+
+function getBucket(): Bucket {
+  const token = process.env.UPSTASH_BLOB_TOKEN;
+  if (!token) {
+    throw new Error(
+      "UPSTASH_BLOB_TOKEN is not configured. Set it in your server environment."
+    );
+  }
+  if (!cachedBucket || cachedToken !== token) {
+    cachedBucket = new Bucket({ token });
+    cachedToken = token;
+  }
+  return cachedBucket;
+}
+
+function assertSafeSegment(value: string, label: string): void {
+  if (!value || value.includes("/") || value.includes("\\") || value.includes("..")) {
+    throw new Error(`Invalid ${label}: "${value}"`);
+  }
+}
+
+function assertSafeFileKey(fileKey: string): void {
+  if (
+    !fileKey ||
+    fileKey.startsWith("/") ||
+    fileKey.includes("\\") ||
+    fileKey.split("/").some((segment) => segment === "" || segment === "." || segment === "..")
+  ) {
+    throw new Error(`Invalid fileKey: "${fileKey}"`);
+  }
+}
+
+export function resolveMimeType(ext: string, providedMimeType?: string): string {
+  const normalizedExt = ext.toLowerCase().replace(/^\./, "");
+  if (
+    providedMimeType &&
+    providedMimeType !== "application/octet-stream" &&
+    /^[\w.+-]+\/[\w.+-]+/.test(providedMimeType)
+  ) {
+    return providedMimeType;
+  }
+  return MIME_BY_EXT[normalizedExt] || "application/octet-stream";
+}
 
 /**
- * Supabase Storage abstraction for production deployments.
- * Files are stored at: {sessionId}/{fileId}.{ext}
+ * Private Upstash Blob storage adapter.
+ * Objects are stored at: {sessionId}/{fileId}.{ext}
+ * Never exposes public URLs; reads use short-lived signed URLs or server-side streams.
  */
 export const fileStorage = {
   /**
-   * Save a file buffer to Supabase storage
+   * Upload a file buffer to a private Upstash Blob bucket with SHA-256 verification.
    */
   async save(
     sessionId: string,
     fileId: string,
     ext: string,
-    buffer: Buffer
+    buffer: Buffer,
+    contentType?: string
   ): Promise<string> {
-    const fileKey = `${sessionId}/${fileId}.${ext}`;
-    
-    const { error } = await supabase.storage
-      .from(BUCKET_NAME)
-      .upload(fileKey, buffer, {
-        upsert: true,
-        contentType: ext === "pdf" ? "application/pdf" : "application/octet-stream",
-      });
+    assertSafeSegment(sessionId, "sessionId");
+    assertSafeSegment(fileId, "fileId");
+    const cleanExt = ext.toLowerCase().replace(/^\./, "");
+    assertSafeSegment(cleanExt, "extension");
 
-    if (error) {
-      console.error("Supabase Upload Error:", error);
-      throw new Error("Failed to upload file to Supabase.");
+    if (buffer.byteLength > MAX_FILE_SIZE_BYTES) {
+      throw new Error(`File exceeds maximum allowed size of ${MAX_FILE_SIZE_BYTES} bytes.`);
     }
+
+    const fileKey = `${sessionId}/${fileId}.${cleanExt}`;
+    const sha256 = createHash("sha256").update(buffer).digest("hex");
+    const resolvedContentType = resolveMimeType(cleanExt, contentType);
+
+    await getBucket().put(fileKey, buffer, {
+      contentType: resolvedContentType,
+      cache: "no-store",
+      maxSize: MAX_FILE_SIZE_BYTES,
+      sha256,
+    });
 
     return fileKey;
   },
 
   /**
-   * Read a file from Supabase storage (returns Buffer)
+   * Read a private file from Upstash Blob as a Buffer (server-side only).
    */
   async read(fileKey: string): Promise<Buffer> {
-    const { data, error } = await supabase.storage
-      .from(BUCKET_NAME)
-      .download(fileKey);
+    assertSafeFileKey(fileKey);
 
-    if (error || !data) {
-      throw new Error(`Failed to read file from Supabase: ${fileKey}`);
+    try {
+      const download = await getBucket().get(fileKey);
+      const arrayBuffer = await new Response(download.body).arrayBuffer();
+      return Buffer.from(arrayBuffer);
+    } catch (error) {
+      if (BlobError.is(error) && error.code === "not_found") {
+        throw new FileNotFoundError(fileKey);
+      }
+      throw error;
     }
-
-    // Convert Blob/File to Buffer
-    const arrayBuffer = await data.arrayBuffer();
-    return Buffer.from(arrayBuffer);
   },
 
   /**
-   * Delete a file from Supabase storage
+   * Generate a short-lived signed read URL for an existing private object.
+   * Upstash Blob caps signed read URL lifetimes at 10 minutes (default 5m).
+   */
+  async getSignedReadUrl(
+    fileKey: string,
+    options: SignedReadUrlOptions = {}
+  ): Promise<{ url: string; expiresAt: Date }> {
+    assertSafeFileKey(fileKey);
+
+    const bucket = getBucket();
+    const present = await bucket.exists(fileKey);
+    if (!present) {
+      throw new FileNotFoundError(fileKey);
+    }
+
+    return bucket.signedReadUrl(fileKey, {
+      expiresIn: options.expiresIn ?? "5m",
+      ...(options.downloadAs ? { downloadAs: options.downloadAs } : {}),
+      ...(options.contentType ? { contentType: options.contentType } : {}),
+    });
+  },
+
+  /**
+   * Delete a file from Upstash Blob. Missing files are treated as success.
    */
   async delete(fileKey: string): Promise<void> {
-    const { error } = await supabase.storage
-      .from(BUCKET_NAME)
-      .remove([fileKey]);
-
-    if (error) {
-      console.error("Supabase Delete Error:", error);
-    }
+    assertSafeFileKey(fileKey);
+    await getBucket().del(fileKey);
   },
 
   /**
-   * Check if a file exists in Supabase
+   * Check if a file exists in Upstash Blob.
    */
   async exists(fileKey: string): Promise<boolean> {
-    // A simple way to check existence is to request a signed URL and see if it fails,
-    // or list the directory. For efficiency, we will just list the files in the session folder.
-    const sessionId = fileKey.split("/")[0];
-    const fileName = fileKey.split("/")[1];
-    
-    const { data, error } = await supabase.storage
-      .from(BUCKET_NAME)
-      .list(sessionId, {
-        limit: 100,
-        search: fileName,
-      });
+    assertSafeFileKey(fileKey);
+    return getBucket().exists(fileKey);
+  },
 
-    if (error || !data) return false;
-    return data.some(file => file.name === fileName);
+  /**
+   * Retrieve object metadata (size, etag, contentType) without downloading bytes.
+   */
+  async info(fileKey: string): Promise<BlobInfo> {
+    assertSafeFileKey(fileKey);
+    try {
+      return await getBucket().info(fileKey);
+    } catch (error) {
+      if (BlobError.is(error) && error.code === "not_found") {
+        throw new FileNotFoundError(fileKey);
+      }
+      throw error;
+    }
   },
 };

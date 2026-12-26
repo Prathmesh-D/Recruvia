@@ -1,8 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { fileStorage } from "@/lib/fileStorage";
+import { fileStorage, resolveMimeType } from "@/lib/fileStorage";
 import { extractText } from "@/lib/fileParser";
-import { v4 as uuidv4 } from "uuid";
+import { v4 as uuidv4, validate as isUuid } from "uuid";
+
+const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
+
+class ClientValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ClientValidationError";
+  }
+}
 
 export async function POST(
   request: NextRequest,
@@ -39,65 +48,116 @@ export async function POST(
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       try {
-        const buffer = Buffer.from(await file.arrayBuffer());
-        
-        // Validate magic bytes to prevent MIME spoofing
-        const { fileTypeFromBuffer } = await import('file-type');
-        const fileTypeResult = await fileTypeFromBuffer(buffer);
-        
-        if (!fileTypeResult || !['pdf', 'docx', 'doc'].includes(fileTypeResult.ext)) {
-          throw new Error(`Invalid or unsupported file type. Expected PDF or DOCX, got ${fileTypeResult?.ext || 'unknown'}`);
+        if (file.size > MAX_FILE_SIZE_BYTES) {
+          throw new ClientValidationError("File too large — max 5 MB.");
         }
 
-        const fileId = fileIds[i] || uuidv4();
+        const buffer = Buffer.from(await file.arrayBuffer());
+
+        if (buffer.byteLength > MAX_FILE_SIZE_BYTES) {
+          throw new ClientValidationError("File too large — max 5 MB.");
+        }
+
+        // Validate magic bytes to prevent MIME spoofing
+        const { fileTypeFromBuffer } = await import("file-type");
+        const fileTypeResult = await fileTypeFromBuffer(buffer);
+
+        if (!fileTypeResult || !["pdf", "docx", "doc"].includes(fileTypeResult.ext)) {
+          throw new ClientValidationError(
+            `Invalid or unsupported file type. Expected PDF or DOCX, got ${fileTypeResult?.ext || "unknown"}`
+          );
+        }
+
+        const rawProvidedId = fileIds[i]?.trim();
+        if (rawProvidedId && !isUuid(rawProvidedId)) {
+          throw new ClientValidationError("Invalid file identifier.");
+        }
+        const fileId = rawProvidedId || uuidv4();
+
         const ext = fileTypeResult.ext; // Safely use the verified extension
+        // Derive canonical MIME type from verified magic bytes (never trust spoofable client file.type)
+        const canonicalMimeType = resolveMimeType(ext);
 
         // Extract text — this is what drives AI scoring
-        const rawText = await extractText(buffer, file.type);
-
-        // Save file to Supabase — if this fails, we still create the DB record
-        // because rawResumeText is what's needed for scoring
-        let fileKey = `${sessionId}/${fileId}.${ext}`;
+        let rawText: string;
         try {
-          fileKey = await fileStorage.save(sessionId, fileId, ext, buffer);
-        } catch (storageErr: any) {
-          console.warn(`File storage failed for ${file.name}, continuing with text extraction only:`, storageErr.message);
+          rawText = await extractText(buffer, canonicalMimeType);
+        } catch {
+          throw new ClientValidationError("Failed to extract text from resume file.");
         }
 
-        // Upsert DB record using idempotency key
-        const candidate = await prisma.candidateResult.upsert({
+        const existingCandidate = await prisma.candidateResult.findUnique({
           where: { id: fileId },
-          update: {},
-          create: {
-            id: fileId,
-            sessionId,
-            originalName: file.name,
-            fileSizeBytes: file.size,
-            mimeType: file.type,
-            fileKey,
-            rawResumeText: rawText,
-            status: "PENDING",
-          },
+          select: { id: true, sessionId: true },
         });
+
+        if (existingCandidate && existingCandidate.sessionId !== sessionId) {
+          throw new ClientValidationError("File ID belongs to a different session.");
+        }
+
+        // Upload to private Upstash Blob bucket first; abort before DB write on failure
+        const fileKey = await fileStorage.save(
+          sessionId,
+          fileId,
+          ext,
+          buffer,
+          canonicalMimeType
+        );
+
+        // Upsert DB record using idempotency key; clean up newly uploaded blob if DB fails
+        let candidate;
+        try {
+          candidate = await prisma.candidateResult.upsert({
+            where: { id: fileId },
+            update: {},
+            create: {
+              id: fileId,
+              sessionId,
+              originalName: file.name,
+              fileSizeBytes: buffer.byteLength,
+              mimeType: canonicalMimeType,
+              fileKey,
+              rawResumeText: rawText,
+              status: "PENDING",
+            },
+          });
+        } catch (dbErr) {
+          if (!existingCandidate) {
+            await fileStorage.delete(fileKey).catch((cleanupErr) => {
+              console.error(
+                `Failed to clean up Upstash Blob object ${fileKey} after DB failure:`,
+                cleanupErr instanceof Error ? cleanupErr.message : "Unknown error"
+              );
+            });
+          }
+          throw dbErr;
+        }
 
         results.push({
           fileId: candidate.id,
           filename: file.name,
           status: "success",
         });
-      } catch (error: any) {
-        console.error(`Failed to process ${file.name}:`, error);
+      } catch (error: unknown) {
+        const isClientErr = error instanceof ClientValidationError;
+        console.error(
+          `Failed to process ${file.name}:`,
+          error instanceof Error ? error.message : "Unknown error"
+        );
         results.push({
           filename: file.name,
           status: "error",
-          error: error.message || "Parse failed",
+          error: isClientErr ? error.message : "Failed to store or process resume.",
         });
       }
     }
 
     return NextResponse.json({ uploaded: results }, { status: 200 });
   } catch (error) {
-    console.error("Resume upload error:", error);
+    console.error(
+      "Resume upload error:",
+      error instanceof Error ? error.message : "Unknown error"
+    );
     return NextResponse.json(
       { error: { code: "UPLOAD_FAILED", message: "Failed to upload resumes." } },
       { status: 500 }

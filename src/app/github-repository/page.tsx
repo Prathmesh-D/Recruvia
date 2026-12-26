@@ -346,7 +346,7 @@ export default function GitHubRepositoryPage() {
   const stats = [
     { label: "Core Stack", value: "Next.js 15 / TS", desc: "Cherry Vanilla Theme", color: "border-primary text-primary" },
     { label: "AI Engine", value: "Gemini 2.0 Flash", desc: "Zod Schema Enforced", color: "border-primary text-primary" },
-    { label: "Database ORM", value: "Prisma / Postgres", desc: "Supabase Relational", color: "border-neutral-900 text-neutral-900" },
+    { label: "Database ORM", value: "Prisma / Postgres", desc: "Prisma Postgres", color: "border-neutral-900 text-neutral-900" },
     { label: "Build Integrity", value: "Online / Validated", desc: "npx tsc passing", color: "border-success text-success" }
   ];
 
