@@ -153,7 +153,7 @@ export default function DeveloperPage() {
                   <Mail size={14} /> Email
                 </a>
                 <a
-                  href="https://prathmesh-d.github.io/Resume/Resume.pdf"
+                  href="https://prathmeshcv.vercel.app/"
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#4285F4] text-white border-2 border-neutral-900 rounded-md font-bold text-xs shadow-[2px_2px_0px_#1A1412] hover:translate-x-[1px] hover:translate-y-[1px] hover:shadow-[1px_1px_0px_#1A1412] transition-all"
